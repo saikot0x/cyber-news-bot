@@ -40,10 +40,10 @@ jobs:
           MODE: ${{ github.event.inputs.mode || (github.event.schedule == '20 */3 * * *' && 'world') || 'alert' }}
         run: python news_bot.py "$MODE"
 
-      - name: Save seen.json
+      -      - name: Save seen.json
         if: always()
         run: |
           git config user.name "news-bot"
           git config user.email "news-bot@users.noreply.github.com"
-          [ -f seen.json ] && git add seen.json || true
+          for f in seen.json latest.json; do [ -f "$f" ] && git add "$f"; done; true
           git diff --cached --quiet || (git commit -m "update seen" && git pull --rebase && git push)
