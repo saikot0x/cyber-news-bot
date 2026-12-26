@@ -1,0 +1,49 @@
+name: Cyber News
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+    - cron: "20 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "alert / world / daily"
+        type: choice
+        default: alert
+        options: [alert, world, daily]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cyber-news
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Run bot
+        env:
+          DISCORD_BD_WEBHOOK: ${{ secrets.DISCORD_BD_WEBHOOK }}
+          DISCORD_WORLD_WEBHOOK: ${{ secrets.DISCORD_WORLD_WEBHOOK }}
+          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '20 */3 * * *' && 'world') || 'alert' }}
+        run: python news_bot.py "$MODE"
+
+      - name: Save seen.json
+        if: always()
+        run: |
+          git config user.name "news-bot"
+          git config user.email "news-bot@users.noreply.github.com"
+          [ -f seen.json ] && git add seen.json || true
+          git diff --cached --quiet || (git commit -m "update seen" && git pull --rebase && git push)
