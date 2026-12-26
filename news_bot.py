@@ -20,7 +20,7 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import feedparser
 import requests
@@ -34,6 +34,10 @@ DRY_RUN = bool(os.environ.get("DRY_RUN"))
 STRICT_COUNTRY = os.environ.get("STRICT_COUNTRY", "1") != "0"   # 1 = headline e desher nam thakte hobe
 
 SEEN_FILE = os.environ.get("SEEN_FILE", "seen.json")
+LATEST_FILE = os.environ.get("LATEST_FILE", "latest.json")   # Discord /news command ei file pore
+LATEST_HOURS = 48          # latest.json e koto ghontar khobor rakhbe
+FETCH_IMAGES = os.environ.get("FETCH_IMAGES", "1") != "0"   # chhobi na thakle article theke chhobi ante cheshta
+MAX_IMAGE_FETCH = 40       # ek run e max koyta khoborer jonno chhobi khujbe
 
 MAX_AGE_HOURS = 36        # er cheye purono khobor ashbe na
 FUZZY_WINDOW_HOURS = 72   # ek-i ghotonar onno headline ei somoyer moddhe dhora hobe
@@ -431,6 +435,121 @@ def newest_first(items, limit):
 
 
 # =====================================================================
+# THUMBNAIL (RSS e chhobi na thakle article page theke og:image ane)
+# =====================================================================
+_img_budget = [0]
+
+
+def og_image(url):
+    try:
+        with requests.get(url, headers=HEADERS, timeout=12, stream=True) as r:
+            if r.status_code != 200 or "html" not in r.headers.get("content-type", ""):
+                return None
+            raw = b""
+            for chunk in r.iter_content(65536):
+                raw += chunk
+                if len(raw) > 262144 or b"</head>" in raw:
+                    break
+            text = raw.decode(r.encoding or "utf-8", errors="ignore")
+    except Exception:
+        return None
+    for tag in re.findall(r"<meta[^>]+>", text, re.IGNORECASE):
+        if re.search(r'(?:property|name)=["\'](?:og:image(?::secure_url)?|twitter:image(?::src)?)["\']',
+                     tag, re.IGNORECASE):
+            m = re.search(r'content=["\']([^"\']+)', tag, re.IGNORECASE)
+            if m:
+                u = urljoin(url, html.unescape(m.group(1)))
+                if u.startswith("http"):
+                    return u
+    return None
+
+
+def resolve_google(url):
+    """Google News er redirect link theke asol article link ber kore (na pele None)"""
+    try:
+        from googlenewsdecoder import gnewsdecoder
+    except ImportError:
+        return None
+    try:
+        res = gnewsdecoder(url, interval=1)
+        if res.get("status"):
+            return res.get("decoded_url")
+    except Exception:
+        pass
+    return None
+
+
+def enrich_images(items):
+    if not FETCH_IMAGES:
+        return
+    for it in items:
+        if it["image"] or _img_budget[0] >= MAX_IMAGE_FETCH:
+            continue
+        _img_budget[0] += 1
+        url = it["link"]
+        if "news.google.com" in url:
+            url = resolve_google(url)
+            if not url:
+                continue
+        it["image"] = og_image(url)
+        time.sleep(0.5)
+
+
+# =====================================================================
+# LATEST.JSON (Discord /news command ei file theke porbe)
+# =====================================================================
+class Latest:
+    def __init__(self, path):
+        self.path = path
+        self.sections = {}
+        self.changed = False
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.sections = json.load(f).get("sections", {})
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass
+
+    def add(self, key, items):
+        cur = self.sections.setdefault(key, [])
+        have = {x["link"] for x in cur}
+        for it in items:
+            if it["link"] in have:
+                continue
+            cur.append({
+                "source": it["source"], "title": it["title"], "link": it["link"],
+                "summary": (it["summary"] or "")[:160], "ts": int(it["ts"] or time.time()),
+            })
+            have.add(it["link"])
+            self.changed = True
+
+    def save(self):
+        if DRY_RUN:
+            return
+        cutoff = time.time() - LATEST_HOURS * 3600
+        for key in list(self.sections):
+            items = [x for x in self.sections[key] if x["ts"] >= cutoff]
+            items.sort(key=lambda x: x["ts"], reverse=True)
+            cap = 80 if "Bangladesh" in key else 60 if "Global" in key else 15
+            items = items[:cap]
+            if len(items) != len(self.sections[key]):
+                self.changed = True
+            if items:
+                self.sections[key] = items
+            else:
+                del self.sections[key]
+        if not self.changed:
+            return
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"updated": int(time.time()), "sections": self.sections},
+                      f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, self.path)
+
+
+LATEST = Latest(LATEST_FILE)
+
+
+# =====================================================================
 # DISCORD
 # =====================================================================
 def make_embed(it, color, thumbs=True):
@@ -474,6 +593,7 @@ def send_section(hook, title, items, color, dd):
     """items ke batch kore pathay; shafollo hole dd te permanent save kore"""
     if not items:
         return 0
+    LATEST.add(title, items)
     if DRY_RUN:
         print(f"\n=== {title} ({len(items)}) ===")
         for it in items:
@@ -482,6 +602,7 @@ def send_section(hook, title, items, color, dd):
     if not hook:
         print(f"[skip] {title}: webhook set kora nei")
         return 0
+    enrich_images(items)
     stamp = datetime.now(BD_TZ).strftime("%d %b, %I:%M %p")
     sent = 0
     for i in range(0, len(items), BATCH):
@@ -518,8 +639,7 @@ def main():
         mode = "alert"
 
     if not DRY_RUN and not (BD_WEBHOOK or WORLD_WEBHOOK):
-        print("[error] DISCORD_BD_WEBHOOK / DISCORD_WORLD_WEBHOOK set kora nei")
-        sys.exit(1)
+        print("[info] webhook set kora nei: silent mode (channel e kichu pathabe na, shudhu latest.json update hobe)")
 
     dd = Dedupe(SEEN_FILE)
     total = 0
@@ -543,6 +663,7 @@ def main():
             total += send_section(WORLD_WEBHOOK, label, items, COLOR_COUNTRY, dd)
 
     dd.save()
+    LATEST.save()
     print(f"[done] mode={mode} sent={total}" + (" (dry run)" if DRY_RUN else ""))
 
 

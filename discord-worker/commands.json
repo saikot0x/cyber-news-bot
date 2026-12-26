@@ -1,0 +1,23 @@
+[
+  {
+    "name": "news",
+    "description": "Cyber news: Bangladesh + world er shorboshesh khobor",
+    "type": 1,
+    "options": [
+      {
+        "type": 3,
+        "name": "section",
+        "description": "bangladesh, global, india, usa, uk, japan ... (khali dile shob dekhabe)",
+        "required": false
+      },
+      {
+        "type": 4,
+        "name": "hours",
+        "description": "koto ghontar khobor (default 24)",
+        "required": false,
+        "min_value": 1,
+        "max_value": 48
+      }
+    ]
+  }
+]
